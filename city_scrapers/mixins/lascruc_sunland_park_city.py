@@ -1,216 +1,302 @@
 import re
 from datetime import datetime
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 import scrapy
-from city_scrapers_core.constants import (
-    CANCELLED,
-    CITY_COUNCIL,
-    COMMISSION,
-    NOT_CLASSIFIED,
-)
 from city_scrapers_core.items import Meeting
 from city_scrapers_core.spiders import CityScrapersSpider
+from dateutil.relativedelta import relativedelta
+from scrapy import signals
+from twisted.python.failure import Failure
+from w3lib.url import add_or_replace_parameter
+
+# "November 19, 2026 9:00 am - 10:00 am" or "July 7, 2026 5:30 pm"
+DATE_RE = re.compile(
+    r"^(?P<date>\w+ \d{1,2}, \d{4})\s+(?P<start>\d{1,2}:\d{2} [ap]m)"
+    r"(?:\s*-\s*(?P<end>\d{1,2}:\d{2} [ap]m))?$",
+    flags=re.IGNORECASE,
+)
+CANCELLED_RE = re.compile(r"^\s*CANCELL?ED\b[\s:\-–]*", flags=re.IGNORECASE)
 
 
-class LasCrucesSunlandParkCityMixinMeta(type):
+class SunlandParkSourceError(Exception):
+    """The Sunland Park meetings calendar could not be read, so meetings
+    would be missed."""
+
+
+class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
     """
-    Metaclass that enforces required static variables on child spiders.
+    Meetings come from the City of Sunland Park's public meetings calendar, a
+    GovStack events module (the same platform as
+    city-scrapers-grand-rapids' gra_city mixin). Each spider searches the
+    calendar once per category in `categories` over a date range. The results
+    table has the date, title, detail page and document links (agenda, agenda
+    packet, minutes, livestream/recording) for every meeting, so meeting detail
+    pages are not requested.
+
+    The site answers 403 to the project's user agent and redirects to a
+    reCAPTCHA page when requests come too fast, so requests send a browser
+    user agent and are made one at a time with a delay. When a run looks
+    broken (a request failed, the reCAPTCHA page was served, the page layout
+    changed or no meetings were found) one SunlandParkSourceError listing
+    every problem is sent to Sentry.
     """
 
-    def __init__(cls, name, bases, dct):
-        if name == "LasCrucesSunlandParkCityMixin":
-            super().__init__(name, bases, dct)
-            return
+    name = None
+    agency = None
+    categories = None
+    classification = None
 
-        if any(
-            getattr(base, "__name__", "") == "LasCrucesSunlandParkCityMixin"
-            for base in bases
-        ):
-            required_static_vars = ["agency", "name", "meeting_type_label"]
-            missing_vars = [var for var in required_static_vars if var not in dct]
+    _required_vars = ["name", "agency", "categories", "classification"]
 
-            if missing_vars:
-                missing_vars_str = ", ".join(missing_vars)
-                raise NotImplementedError(
-                    f"{name} must define the following static variable(s): "
-                    f"{missing_vars_str}."
-                )
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        missing_vars = [var for var in cls._required_vars if not getattr(cls, var)]
+        if missing_vars:
+            raise NotImplementedError(
+                f"{cls.__name__} must define the following static variable(s): "
+                f"{', '.join(missing_vars)}."
+            )
 
-        super().__init__(name, bases, dct)
-
-
-class LasCrucesSunlandParkCityMixin(
-    CityScrapersSpider, metaclass=LasCrucesSunlandParkCityMixinMeta
-):
     timezone = "America/Denver"
-    source_url = "https://sunlandpark-nm.gov/city-clerk/#agenda"
+    base_url = "https://events.sunlandpark-nm.gov"
+    source_url = "https://events.sunlandpark-nm.gov/publicmeetings"
+    search_url = "https://events.sunlandpark-nm.gov/publicmeetings/Index"
+    location = {
+        "name": "City Council Chambers",
+        "address": "1000 McNutt Rd. Suite A, Sunland Park, NM 88063",
+    }
 
-    custom_settings = {"ROBOTSTXT_OBEY": False}
+    UA_HEADER = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36"  # noqa
+
+    custom_settings = {
+        "ROBOTSTXT_OBEY": False,
+        "DOWNLOAD_DELAY": 5,
+        "RANDOMIZE_DOWNLOAD_DELAY": True,
+        "CONCURRENT_REQUESTS_PER_DOMAIN": 1,
+    }
+
+    years_back = 2
+    months_ahead = 6
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pages_requested = 0
+        self._pages_ok = 0
+        self._failed_requests = 0
+        self._captcha_pages = 0
+        self._layout_errors = 0
+        self._rows_seen = 0
+        self._rows_skipped = 0
+        self._meetings_parsed = 0
+        self._seen_starts = set()
+
+    @classmethod
+    def from_crawler(cls, crawler, *args, **kwargs):
+        spider = super().from_crawler(crawler, *args, **kwargs)
+        crawler.signals.connect(spider._on_spider_closed, signal=signals.spider_closed)
+        return spider
 
     def start_requests(self):
-        yield scrapy.Request(url=self.source_url, callback=self.parse)
+        now = datetime.now(tz=ZoneInfo(self.timezone))
+        start_date = now - relativedelta(years=self.years_back)
+        end_date = now + relativedelta(months=self.months_ahead)
+        for category in self.categories:
+            params = {
+                "action": "search",
+                "StartDate": start_date.strftime("%m/%d/%y"),
+                "EndDate": end_date.strftime("%m/%d/%y"),
+                "Category": category,
+            }
+            yield self._search_request(
+                f"{self.search_url}?{urlencode(params)}", category=category, page=0
+            )
 
-    def parse(self, response):
-        section = self._get_section_node(response)
-        if not section:
+    def _search_request(self, url, category, page):
+        self._pages_requested += 1
+        return scrapy.Request(
+            url=url,
+            headers={"User-Agent": self.UA_HEADER},
+            callback=self.parse,
+            errback=self._request_failed,
+            cb_kwargs={"category": category, "page": page},
+            dont_filter=True,
+        )
+
+    def parse(self, response, category=None, page=0):
+        if "/recaptcha" in response.url.lower():
+            self._captcha_pages += 1
             self.logger.warning(
-                "Could not find section for %s", self.meeting_type_label
+                "Sunland Park calendar served its reCAPTCHA page for %s (page %s)",
+                category,
+                page,
             )
             return
-        month_nodes = section.css("ul.sub-menu > li.menu-item-has-children")
-        for month_node in month_nodes:
 
-            meeting_nodes = month_node.css("ul.sub-menu > li")
-            for meeting_node in meeting_nodes:
-                meeting = self._parse_meeting(meeting_node, response)
-                if meeting:
-                    yield meeting
+        if not response.css("#CalendarSearchForm"):
+            self._layout_errors += 1
+            self.logger.warning(
+                "Sunland Park calendar page has no search form: %s", response.url
+            )
+            return
 
-    def _get_section_node(self, response):
-        meeting_type_sections = response.css(
-            "nav.elementor-nav-menu--main > ul.elementor-nav-menu > li.menu-item-has-children"  # noqa
-        )
+        self._pages_ok += 1
+        column_titles = self._parse_column_titles(response)
+        for row in response.css(".EVN_table tbody tr"):
+            self._rows_seen += 1
+            meeting = self._parse_meeting(row, response, column_titles)
+            if meeting:
+                yield meeting
 
-        for section in meeting_type_sections:
-            meeting_type = section.css("a::text").get().strip()
-            if meeting_type == self.meeting_type_label:
-                return section
+        next_page = page + 1
+        if next_page < self._total_pages(response):
+            yield self._search_request(
+                add_or_replace_parameter(response.url, "Page", str(next_page)),
+                category=category,
+                page=next_page,
+            )
 
-        return None
-
-    def _parse_meeting(self, meeting_node, response):
-        title = meeting_node.css("a")
-        if not title:
+    def _parse_meeting(self, row, response, column_titles):
+        title_link = row.css('td[headers="c2"] a')
+        raw_title = " ".join(" ".join(title_link.css("::text").getall()).split())
+        start, end = self._parse_start_end(row)
+        if not raw_title or start is None:
+            self._rows_skipped += 1
+            self.logger.warning(
+                "Skipping row without a title or start time: %r",
+                " ".join(" ".join(row.css("::text").getall()).split()),
+            )
             return None
-        title_text = " ".join(
-            part.strip() for part in title.css("::text").getall() if part.strip()
-        ).strip()
-        href = title.attrib.get("href")
-        if not title_text or not href:
+
+        if start in self._seen_starts:
+            self.logger.info("Skipping duplicate meeting at %s", start)
             return None
+        self._seen_starts.add(start)
 
-        start = self._parse_start(title_text)
-        if not start:
-            return None
-
-        status = CANCELLED if self._is_cancelled(title_text) else None
-
-        links = [{"href": response.urljoin(href), "title": "Agenda"}]
-
-        video_url = meeting_node.css("ul.sub-menu li a::attr(href)").get()
-        if video_url:
-            links.append({"href": response.urljoin(video_url), "title": "Video"})
-
+        href = title_link.attrib.get("href")
         meeting = Meeting(
-            title=self._parse_title(title_text),
+            title=self._parse_title(raw_title),
             description="",
-            classification=self._parse_classification(),
+            classification=self.classification,
             start=start,
-            end=None,
+            end=end,
             all_day=False,
-            time_notes="Please refer to the agenda for meeting location details",
-            location={"name": "", "address": ""},
-            links=self._dedupe_links(links),
-            source=self.source_url,
+            time_notes="",
+            location=dict(self.location),
+            links=self._parse_links(row, response, column_titles),
+            source=response.urljoin(href) if href else self.source_url,
         )
-
-        meeting["status"] = status or self._get_status(meeting)
+        meeting["status"] = self._get_status(meeting, text=raw_title)
         meeting["id"] = self._get_id(meeting)
+        self._meetings_parsed += 1
         return meeting
 
-    def _parse_start(self, title_text):
-        """Parse start datetime from title text"""
-        patterns = [
-            r"(\w+ \d{1,2},? \d{4},? \d{1,2}:\d{2} \w{2})",
-            r"(\d{1,2}/\d{1,2}/\d{4},? \d{1,2}:\d{2} \w{2})",
-            r"(\d{1,2}/\d{1,2}/\d{4})\s*[–-]\s*(\d{1,2}:\d{2} \w{2})",
-            r"(\d{1,2}/\d{1,2}/\d{4})",
-        ]
+    def _parse_start_end(self, row):
+        text = " ".join(" ".join(row.css('td[headers="c1"] ::text').getall()).split())
+        match = DATE_RE.match(text)
+        if not match:
+            return None, None
+        start = datetime.strptime(
+            f"{match['date']} {match['start'].lower()}", "%B %d, %Y %I:%M %p"
+        )
+        end = None
+        if match["end"]:
+            end = datetime.strptime(
+                f"{match['date']} {match['end'].lower()}", "%B %d, %Y %I:%M %p"
+            )
+        return start, end
 
-        date_formats = [
-            "%B %d %Y %I:%M %p",
-            "%b %d %Y %I:%M %p",
-            "%m/%d/%Y %I:%M %p",
-            "%m/%d/%Y",
-        ]
+    def _parse_title(self, raw_title):
+        """Drop "CANCELLED:" style prefixes; the status keeps the cancellation."""
+        title = CANCELLED_RE.sub("", raw_title).strip()
+        return title or raw_title
 
-        for i, pattern in enumerate(patterns):
-            date_match = re.search(pattern, title_text)
-            if date_match:
-                if i == 2:
-                    date_str = date_match.group(1)
-                    time_str = date_match.group(2)
-                    combined_str = f"{date_str} {time_str}"
-                else:
-                    date_str = date_match.group(1).replace(",", "").strip()
-                    combined_str = date_str
+    def _parse_column_titles(self, response):
+        """Map each document column's header id to its label, e.g. "Minutes"."""
+        titles = {}
+        for th in response.css(".EVN_table thead th"):
+            th_id = th.attrib.get("id")
+            label = " ".join(" ".join(th.css("::text").getall()).split())
+            if th_id and th_id not in ("c1", "c2") and label:
+                titles[th_id] = label.replace(" \\ ", " / ")
+        return titles
 
-                for fmt in date_formats:
-                    try:
-                        return datetime.strptime(combined_str, fmt)
-                    except ValueError:
-                        continue
-
-                self.logger.warning(
-                    "Failed to parse date from '%s' in '%s'",
-                    combined_str,
-                    title_text,
+    def _parse_links(self, row, response, column_titles):
+        links = []
+        for cell in row.css("td"):
+            column_title = column_titles.get(cell.attrib.get("headers"))
+            if not column_title:
+                continue
+            for link in cell.css("a"):
+                href = link.attrib.get("href")
+                if not href:
+                    continue
+                link_text = " ".join(" ".join(link.css("::text").getall()).split())
+                title = (
+                    link_text
+                    if column_title.lower() == "other" and link_text
+                    else column_title
                 )
+                links.append({"title": title, "href": response.urljoin(href)})
+        return links
 
-        return None
+    def _total_pages(self, response):
+        script = " ".join(response.css("script::text").getall())
+        match = re.search(r"bootpag\(\s*\{[^}]*total\s*:\s*(\d+)", script)
+        return int(match.group(1)) if match else 1
 
-    def _parse_title(self, title_text):
-        date_patterns = [
-            r"–?\s*\w+ \d{1,2},? \d{4},? \d{1,2}:\d{2} \w{2}",
-            r"–?\s*\d{1,2}/\d{1,2}/\d{4},? \d{1,2}:\d{2} \w{2}",
-            r"–?\s*\d{1,2}/\d{1,2}/\d{4}\s*[–-]\s*\d{1,2}:\d{2} \w{2}",
-            r"–?\s*\d{1,2}/\d{1,2}/\d{4}",
-        ]
+    def _request_failed(self, failure):
+        self._failed_requests += 1
+        request = getattr(failure, "request", None)
+        self.logger.warning(
+            "Request failed: %s %r", getattr(request, "url", ""), failure.value
+        )
 
-        cleanup_patterns = [
-            r"(?:NOTICE\s+OF\s+)?CANCELL(?:ATION|ED)\s+(?:OF\s+)?",
-            r"\s+VIDEO:.*$",
-            r"\s*\|\s*\w+ \d{1,2}(?:st|nd|rd|th).*$",
-        ]
+    def _on_spider_closed(self, spider, reason):
+        """
+        Send one SunlandParkSourceError to Sentry when the run looks broken:
+        a request failed, the reCAPTCHA page was served, the page layout
+        changed (a page without the search form or a row that could not be
+        parsed), or no meetings were found at all.
+        """
+        problems = []
+        if self._failed_requests:
+            problems.append(f"{self._failed_requests} failed request(s)")
+        if self._captcha_pages:
+            problems.append(f"{self._captcha_pages} reCAPTCHA page(s)")
+        if self._layout_errors or self._rows_skipped:
+            problems.append(
+                f"page layout changed ({self._layout_errors} page(s) without the "
+                f"search form, {self._rows_skipped} row(s) could not be parsed)"
+            )
+        if reason == "finished" and self._meetings_parsed == 0:
+            problems.append("0 meetings parsed")
 
-        title = title_text
-        for pattern in date_patterns:
-            title = re.sub(pattern, "", title, flags=re.IGNORECASE).strip()
+        if problems:
+            summary = (
+                f"(finish_reason={reason}, "
+                f"pages ok={self._pages_ok}/{self._pages_requested}, "
+                f"rows={self._rows_seen}, "
+                f"meetings={self._meetings_parsed})"
+            )
+            self._report_error(
+                SunlandParkSourceError(f"{self.name}: {'; '.join(problems)} {summary}")
+            )
 
-        for pattern in cleanup_patterns:
-            title = re.sub(pattern, "", title, flags=re.IGNORECASE).strip()
-
-        title = re.sub(r":\s*$", "", title).strip()
-
-        return title if title else title_text
-
-    def _parse_classification(self):
-        label = getattr(self, "meeting_type_label", "").lower()
-
-        if "city council" in label:
-            return CITY_COUNCIL
-        elif "planning" in label and "zoning" in label:
-            return COMMISSION
-        else:
-            return NOT_CLASSIFIED
-
-    def _dedupe_links(self, links):
-        seen = set()
-        deduped = []
-
-        for link in links:
-            link_tuple = (link["href"], link["title"])
-            if link_tuple not in seen:
-                seen.add(link_tuple)
-                deduped.append(link)
-
-        return deduped
-
-    def _is_cancelled(self, title_text):
-        """Check if meeting is cancelled based on title text"""
-        title_lower = title_text.lower()
-        return (
-            "cancellation" in title_lower
-            or "cancelled" in title_lower
-            or "canceled" in title_lower
+    def _report_error(self, exc):
+        """
+        Send exc to Sentry through the spider_error signal. It is logged as a
+        warning: Sentry's logging integration turns ERROR records into events
+        too, which would report it twice.
+        """
+        self.logger.warning(str(exc))
+        self.crawler.stats.inc_value(
+            f"spider_exceptions/{exc.__class__.__name__}", spider=self
+        )
+        self.crawler.signals.send_catch_log(
+            signal=signals.spider_error,
+            failure=Failure(exc),
+            response=None,
+            spider=self,
         )
