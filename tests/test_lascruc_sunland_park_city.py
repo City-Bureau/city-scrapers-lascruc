@@ -320,16 +320,133 @@ def test_no_next_page_on_last_page():
     assert not [r for r in results if isinstance(r, Request)]
 
 
-def test_duplicate_start_times_are_skipped():
+def _run(spider, *pages):
+    """Run the council spider's two category searches through parse or the
+    errback. Each page is a (filename, category) pair, a response, or None for a
+    failed request. Returns the meetings yielded."""
     with freeze_time(FROZEN_TIME):
-        spider = LascrucSunlandParkCityCouncilSpider()
-        response = _response(
-            "lascruc_sunland_park_city_council.html", "Regular City Council Meeting"
+        list(spider.start_requests())
+        results = []
+        for page in pages:
+            if page is None:
+                failure = MagicMock()
+                failure.request.url = SEARCH_URL.format("x")
+                results += spider._request_failed(failure)
+            elif isinstance(page, tuple):
+                filename, category = page
+                results += list(
+                    spider.parse(_response(filename, category), category=category)
+                )
+            else:
+                results += list(spider.parse(page, category="x"))
+    return [r for r in results if not isinstance(r, Request)]
+
+
+COUNCIL_PAGE = (
+    "lascruc_sunland_park_city_council.html",
+    "Regular City Council Meeting",
+)
+WORK_SESSION_PAGE = (
+    "lascruc_sunland_park_city_work_session.html",
+    "City Council Work Session",
+)
+CAPTCHA_PAGE = HtmlResponse(
+    url="https://events.sunlandpark-nm.gov/ReCaptcha?returnUrl=x",
+    body=b"<html></html>",
+)
+
+
+def test_meetings_are_held_until_the_last_page():
+    spider = _spider_with_crawler()
+    with freeze_time(FROZEN_TIME):
+        list(spider.start_requests())
+        first = list(spider.parse(_response(*COUNCIL_PAGE), category=COUNCIL_PAGE[1]))
+        last = list(
+            spider.parse(_response(*WORK_SESSION_PAGE), category=WORK_SESSION_PAGE[1])
         )
-        first = list(spider.parse(response, category="x"))
-        second = list(spider.parse(response, category="x"))
-    assert len(first) == 14
-    assert second == []
+    assert first == []
+    assert len(last) == 15
+    spider._on_spider_closed(spider, "finished")
+    assert _reported(spider) == []
+
+
+def _council_page_with(old, new):
+    """The council fixture with its first occurrence of old replaced"""
+    with open(join(FILES, "lascruc_sunland_park_city_council.html")) as f:
+        body = f.read().replace(old, new, 1)
+    return HtmlResponse(
+        url=SEARCH_URL.format("x"), body=body.encode(), encoding="utf-8"
+    )
+
+
+def test_duplicate_meetings_are_skipped():
+    spider = _spider_with_crawler()
+    assert len(_run(spider, COUNCIL_PAGE, COUNCIL_PAGE)) == 14
+
+
+def test_meetings_at_the_same_time_are_kept():
+    # Give the Aug 12 work session the same start as the Oct 6 council meeting
+    spider = _spider_with_crawler()
+    work_session = HtmlResponse(
+        url=SEARCH_URL.format("x"),
+        body=open(join(FILES, WORK_SESSION_PAGE[0]), "rb")
+        .read()
+        .replace(b"August 12, 2026 9:00 pm", b"October 6, 2026 5:30 pm", 1),
+        encoding="utf-8",
+    )
+    items = _run(spider, COUNCIL_PAGE, work_session)
+    same_time = [i for i in items if i["start"] == datetime(2026, 10, 6, 17, 30)]
+    assert sorted(i["title"] for i in same_time) == [
+        "City Council Meeting",
+        "City Council Work Session",
+    ]
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        (COUNCIL_PAGE, CAPTCHA_PAGE),
+        (CAPTCHA_PAGE, WORK_SESSION_PAGE),
+        (COUNCIL_PAGE, None),
+        (None, WORK_SESSION_PAGE),
+    ],
+    ids=["captcha-last", "captcha-first", "failed-last", "failed-first"],
+)
+def test_incomplete_run_yields_nothing(pages):
+    spider = _spider_with_crawler()
+    assert _run(spider, *pages) == []
+    spider._on_spider_closed(spider, "finished")
+    errors = _reported(spider)
+    assert len(errors) == 1
+    assert "all withheld" in str(errors[0])
+
+
+def test_layout_change_yields_nothing():
+    spider = _spider_with_crawler()
+    new_site = HtmlResponse(
+        url=SEARCH_URL.format("x"), body=b"<html><body>New site</body></html>"
+    )
+    assert _run(spider, COUNCIL_PAGE, new_site) == []
+
+
+@pytest.mark.parametrize(
+    "date_text",
+    [
+        "Sometime in July",
+        "November 31, 2026 5:30 pm",
+        "July 7, 2026 5:30 pm - 13:00 pm",
+    ],
+    ids=["no-date", "invalid-day", "invalid-end"],
+)
+def test_unparsable_row_yields_nothing(date_text):
+    spider = _spider_with_crawler()
+    response = _council_page_with("July 7, 2026 5:30 pm", date_text)
+    assert _run(spider, response, WORK_SESSION_PAGE) == []
+    # The rest of the page is still read
+    assert spider._rows_seen == 15
+    assert spider._meetings_parsed == 14
+    spider._on_spider_closed(spider, "finished")
+    assert "1 row(s) could not be parsed" in str(_reported(spider)[0])
 
 
 def _spider_with_crawler(spider_class=LascrucSunlandParkCityCouncilSpider):

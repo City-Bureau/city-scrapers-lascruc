@@ -41,6 +41,13 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
     broken (a request failed, the reCAPTCHA page was served, the page layout
     changed or no meetings were found) one SunlandParkSourceError listing
     every problem is sent to Sentry.
+
+    Meetings are held until every search page is in, and yielded only if the
+    run is complete. If any search request failed, got the reCAPTCHA page, or
+    the page layout changed (a page without the search form or a row that
+    could not be parsed), the run yields no meetings. A partial run would
+    otherwise make core's DiffPipeline publish each missing upcoming meeting
+    as cancelled; with zero meetings its diff guard keeps the previous feed.
     """
 
     name = None
@@ -90,7 +97,9 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
         self._rows_seen = 0
         self._rows_skipped = 0
         self._meetings_parsed = 0
-        self._seen_starts = set()
+        self._pending_pages = 0
+        self._meetings = []
+        self._seen_meetings = set()
 
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
@@ -115,6 +124,7 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
 
     def _search_request(self, url, category, page):
         self._pages_requested += 1
+        self._pending_pages += 1
         return scrapy.Request(
             url=url,
             headers={"User-Agent": self.UA_HEADER},
@@ -125,6 +135,11 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
         )
 
     def parse(self, response, category=None, page=0):
+        yield from self._parse_page(response, category, page)
+        yield from self._page_done()
+
+    def _parse_page(self, response, category, page):
+        """Hold this page's meetings and request the category's next page"""
         if "/recaptcha" in response.url.lower():
             self._captcha_pages += 1
             self.logger.warning(
@@ -147,7 +162,7 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
             self._rows_seen += 1
             meeting = self._parse_meeting(row, response, column_titles)
             if meeting:
-                yield meeting
+                self._meetings.append(meeting)
 
         next_page = page + 1
         if next_page < self._total_pages(response):
@@ -156,6 +171,28 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
                 category=category,
                 page=next_page,
             )
+
+    def _page_done(self):
+        """Once the last search page is in, yield the held meetings if the run is
+        complete, otherwise none of them"""
+        self._pending_pages -= 1
+        if self._pending_pages > 0:
+            return
+        if self._run_complete():
+            yield from self._meetings
+        elif self._meetings:
+            self.logger.warning(
+                "Withholding %s meeting(s): the run is incomplete",
+                len(self._meetings),
+            )
+
+    def _run_complete(self):
+        return not (
+            self._failed_requests
+            or self._captcha_pages
+            or self._layout_errors
+            or self._rows_skipped
+        )
 
     def _parse_meeting(self, row, response, column_titles):
         title_link = row.css('td[headers="c2"] a')
@@ -169,12 +206,16 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
             )
             return None
 
-        if start in self._seen_starts:
-            self.logger.info("Skipping duplicate meeting at %s", start)
-            return None
-        self._seen_starts.add(start)
-
+        # Each meeting has its own detail page, so two meetings at the same time
+        # (a cancelled meeting and its replacement, say) are both kept
         href = title_link.attrib.get("href")
+        source = response.urljoin(href) if href else self.source_url
+        key = source if href else (start, raw_title)
+        if key in self._seen_meetings:
+            self.logger.info("Skipping duplicate meeting: %s", key)
+            return None
+        self._seen_meetings.add(key)
+
         meeting = Meeting(
             title=self._parse_title(raw_title),
             description="",
@@ -185,7 +226,7 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
             time_notes="",
             location=dict(self.location),
             links=self._parse_links(row, response, column_titles),
-            source=response.urljoin(href) if href else self.source_url,
+            source=source,
         )
         meeting["status"] = self._get_status(meeting, text=raw_title)
         meeting["id"] = self._get_id(meeting)
@@ -193,18 +234,24 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
         return meeting
 
     def _parse_start_end(self, row):
+        """Start and end, or (None, None) when the date can't be read, so the row
+        is counted as skipped instead of stopping the rest of the page"""
         text = " ".join(" ".join(row.css('td[headers="c1"] ::text').getall()).split())
         match = DATE_RE.match(text)
         if not match:
             return None, None
-        start = datetime.strptime(
-            f"{match['date']} {match['start'].lower()}", "%B %d, %Y %I:%M %p"
-        )
-        end = None
-        if match["end"]:
-            end = datetime.strptime(
-                f"{match['date']} {match['end'].lower()}", "%B %d, %Y %I:%M %p"
+        try:
+            start = datetime.strptime(
+                f"{match['date']} {match['start'].lower()}", "%B %d, %Y %I:%M %p"
             )
+            end = None
+            if match["end"]:
+                end = datetime.strptime(
+                    f"{match['date']} {match['end'].lower()}", "%B %d, %Y %I:%M %p"
+                )
+        except ValueError as exc:
+            self.logger.warning("Could not parse meeting date %r: %s", text, exc)
+            return None, None
         return start, end
 
     def _parse_title(self, raw_title):
@@ -252,6 +299,7 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
         self.logger.warning(
             "Request failed: %s %r", getattr(request, "url", ""), failure.value
         )
+        return list(self._page_done())
 
     def _on_spider_closed(self, spider, reason):
         """
@@ -274,11 +322,12 @@ class LasCrucesSunlandParkCityMixin(CityScrapersSpider):
             problems.append("0 meetings parsed")
 
         if problems:
+            withheld = "" if self._run_complete() else ", all withheld"
             summary = (
                 f"(finish_reason={reason}, "
                 f"pages ok={self._pages_ok}/{self._pages_requested}, "
                 f"rows={self._rows_seen}, "
-                f"meetings={self._meetings_parsed})"
+                f"meetings={self._meetings_parsed}{withheld})"
             )
             self._report_error(
                 SunlandParkSourceError(f"{self.name}: {'; '.join(problems)} {summary}")
