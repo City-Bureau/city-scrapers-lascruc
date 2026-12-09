@@ -1,3 +1,5 @@
+from city_scrapers_core.constants import CITY_COUNCIL, COMMISSION
+
 from city_scrapers.mixins.lascruc_sunland_park_city import LasCrucesSunlandParkCityMixin
 
 spider_configs = [
@@ -5,13 +7,22 @@ spider_configs = [
         "class_name": "LascrucSunlandParkCityCouncilSpider",
         "name": "lascruc_sunland_park_city_council",
         "agency": "Sunland Park City Council",
-        "meeting_type_label": "City Council Meetings",
+        "classification": CITY_COUNCIL,
+        "categories": [
+            "Regular City Council Meeting",
+            "City Council Work Session",
+        ],
+        "is_main": True,
     },
     {
         "class_name": "LascrucSunlandParkPlanningAndZoningSpider",
         "name": "lascruc_sunland_park_planning_and_zoning",
         "agency": "Sunland Park Planning and Zoning Commission",
-        "meeting_type_label": "Planning & Zoning Meetings",
+        "classification": COMMISSION,
+        "categories": [
+            "Planning and Zoning",
+            "Special planning and zoning",
+        ],
     },
 ]
 
